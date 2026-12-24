@@ -23,8 +23,11 @@ GTA V's interface (minimap, HUD, phone, fonts) is made of Scaleform `.gfx` files
 - **ActionScript 2** - decompiler and compiler. Read source or P-code, edit, recompile.
 - **Shapes and sprites** - live preview, Transform in pixels, point editing, Replace with an image or SVG, Jump to character.
 - **Texture editor** - `.ytd`, `.dds` and `.png`. Shows the textures a `.gfx` expects, marks missing or wrong-size ones in red, lists which shapes use them.
-- **Text and fonts** - edit dynamic and static text, preview glyphs, add characters, replace or rename fonts (TTF and OTF).
+- **Text and fonts** - edit dynamic and static text, preview glyphs, add characters, replace or rename fonts (TTF and OTF), and **export any font to `.ttf` or `.otf`**.
 - **Search everywhere**, find usages, rename across all scripts.
+- **Compare two files** - what a mod changed against the original: scripts (line diff), texts, shapes, fonts, images and textures (side by side).
+- **Edit history** - a named list of every edit, click to go back or forward (Ctrl+H).
+- **Folder panel and drag and drop** - browse a folder of `.gfx` files, drop files, folders or fonts on the window.
 - **Export** - animations to GIF or PNG sequence, all shapes to SVG.
 - **Safe** - backup on every save, autosave every minute, session restore after a crash.
 - **Two looks** - Classic (FFDec-style) and Modern (iOS-style, Dark and Light, six accent colours).
@@ -63,6 +66,13 @@ You need your own `.gfx` and `.ytd` files, extracted from a copy of the game you
 
 Shapes also have **Edit points**: drag corners (white squares) and curve bends (blue dots) on the preview, then Apply.
 
+## Compare, history and folders
+
+- **Compare two files** (Tools tab, or right-click a file in the folder panel) - pick an original and a modified `.gfx` (or two `.ytd` files). Characters are matched by export name, else by id, so a mod that renumbers many characters will show many changes. Scripts are compared as decompiled ActionScript, falling back to P-code when the source is identical but the bytecode is not.
+- **History** (Ctrl+H) - lists the edits made to the open file by name. Click a line to go to that point; a new edit drops the lines you went back past. Whole-file snapshots, so very large files keep fewer steps (400 MB cap).
+- **Folder panel** (File > Open folder) - lists `.gfx`, `.swf` and `.ytd` files in the folder. Right-click for Compare.
+- **Drag and drop** - `.gfx`, `.ytd`, `.dds`, `.png`, a folder, or a `.ttf` / `.otf` font.
+
 ## Interface: Classic or Modern
 
 The Appearance button at the top right (or Settings > Appearance) switches the look at any time.
@@ -89,8 +99,7 @@ The choice is saved to `%APPDATA%\GFXStudio\settings.ini`.
 - ActionScript 2 only, which is what GTA V's Scaleform movies use. AS3 and ActionScript interfaces are not supported.
 - Flash Player, run and debug are left out on purpose: GTA V Scaleform movies do not run in a normal Flash Player.
 - The texture editor reads and writes the formats GTA V UI textures use. Not built: BC7, creating a new `.ytd`, adding a texture to one (the resource layout is too risky to write without in-game testing).
-- Fonts can be previewed, renamed, replaced and extended, but not exported back to `.ttf`.
-- P-code is shown in GFX Studio's own syntax, which is close to but not identical to FFDec's.
+- P-code uses FFDec's own text format, checked against FFDec's source: `DefineFunction`/`DefineFunction2` with parameter count and the nine true/false flags, `Try` / `Catch {` / `Finally {` parts, pooled strings as plain `"text"` (a literal that also sits in the pool is written `$"text"`), `1f` / `2.0` number suffixes, `GetURL2` and `GotoFrame2` with true/false flags, `GoToLabel`. Untested against FFDec itself: huge or negative whole doubles and exponent formatting may print differently. Edits round-trip byte for byte in GFX Studio. The old forms (`reg:N`, `loc_N`, numeric flags for `GetURL2`/`GotoFrame2`, `GotoLabel`) are still read; the old `Try flags, ...` and `$"text"`-means-pooled forms are not.
 - Previews ignore filters and do not run scripts. SVG replace reads coordinates as shape pixels, so start from an exported SVG; text, images, clips, masks and filters are refused.
 - **Testing:** developed and tested against `minimap.gfx`, `font_lib_efigs_pc.gfx` and `minimap.ytd`, mostly under Wine. It has **not** been tested on every game file or in-game. Keep a copy of your originals.
 

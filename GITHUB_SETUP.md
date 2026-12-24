@@ -8,8 +8,8 @@
 
 ## Steps
 1. Create an empty repo (no README, no license, they are already here).
-2. In this folder: `git init && git add . && git commit -m "GFX Studio 0.2.0" && git branch -M main`
+2. In this folder: `git init && git add . && git commit -m "GFX Studio 0.3.0" && git branch -M main`
 3. `git remote add origin https://github.com/VansOnV/GFX-Studio.git && git push -u origin main`
-4. Releases > Draft a new release > tag `v0.2.0` > paste RELEASE_NOTES_v0.2.0.md > attach GFXStudio-win64.zip > Publish.
-   (Or push the tag `v0.2.0` and the workflow in .github/workflows/build.yml builds and attaches the zip itself.)
+4. Releases > Draft a new release > tag `v0.3.0` > paste RELEASE_NOTES_v0.3.0.md > attach GFXStudio-win64.zip > Publish.
+   (Or push the tag `v0.3.0` and the workflow in .github/workflows/build.yml builds and attaches the zip itself.)
 5. Replace `VansOnV` anywhere you add links. The README's "Download" badge uses relative links and works as is.

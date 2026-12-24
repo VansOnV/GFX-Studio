@@ -46,8 +46,8 @@ pub struct Doc {
     /// The tree lists every tag in file order instead of by kind.
     pub tag_list: bool,
     /// Whole-file snapshots to go back and forward through.
-    history: Vec<Vec<u8>>,
-    future: Vec<Vec<u8>>,
+    history: Vec<Step>,
+    future: Vec<Step>,
     /// Pictures of this movie's external images, from the loaded .ytd files.
     pub textures: crate::render::Textures,
     /// Top-level position of each character.
@@ -55,6 +55,16 @@ pub struct Doc {
     pub needed: BTreeMap<u16, BTreeSet<u16>>,
     pub dependents: BTreeMap<u16, BTreeSet<u16>>,
 }
+
+/// One step of the undo list: what the edit was called and the file as it was on the other side of it.
+pub struct Step {
+    pub label: String,
+    data: Vec<u8>,
+}
+
+/// Snapshots older than this much memory are dropped.
+const HISTORY_BYTES: usize = 400 << 20;
+const HISTORY_STEPS: usize = 200;
 
 pub const SHAPES: [u16; 4] = [2, 22, 32, 83];
 
@@ -341,12 +351,18 @@ impl Doc {
 
     /// Runs a change, remembering the file as it was so it can be undone.
     pub fn edit<T>(&mut self, change: impl FnOnce(&mut Movie) -> Result<T, String>) -> Result<T, String> {
+        self.edit_as("Edit", change)
+    }
+
+    /// Like `edit`, with a name for the history list.
+    pub fn edit_as<T>(&mut self, label: &str, change: impl FnOnce(&mut Movie) -> Result<T, String>) -> Result<T, String> {
         let before = self.movie.save();
         match change(&mut self.movie) {
             Ok(out) => {
-                self.history.push(before);
-                if self.history.len() > 50 {
-                    self.history.remove(0);
+                self.history.push(Step { label: label.into(), data: before });
+                let mut bytes: usize = self.history.iter().map(|s| s.data.len()).sum();
+                while self.history.len() > HISTORY_STEPS || (bytes > HISTORY_BYTES && self.history.len() > 1) {
+                    bytes -= self.history.remove(0).data.len();
                 }
                 self.future.clear();
                 self.modified = true;
@@ -369,15 +385,32 @@ impl Doc {
         !self.future.is_empty()
     }
 
-    /// Returns false when there is nothing to go to.
-    pub fn undo(&mut self, redo: bool) -> Result<bool, String> {
+    /// Names of the edits made, oldest first, and of the ones undone, next to redo first.
+    pub fn steps(&self) -> (Vec<&str>, Vec<&str>) {
+        (self.history.iter().map(|s| s.label.as_str()).collect(), self.future.iter().rev().map(|s| s.label.as_str()).collect())
+    }
+
+    /// Goes one step back or forward. Returns the name of the edit, or None when there is nothing to go to.
+    pub fn undo(&mut self, redo: bool) -> Result<Option<String>, String> {
         let (from, to) = if redo { (&mut self.future, &mut self.history) } else { (&mut self.history, &mut self.future) };
-        let Some(data) = from.pop() else { return Ok(false) };
-        to.push(self.movie.save());
-        self.movie = Movie::open(&data)?;
+        let Some(step) = from.pop() else { return Ok(None) };
+        let label = step.label;
+        to.push(Step { label: label.clone(), data: self.movie.save() });
+        self.movie = Movie::open(&step.data)?;
         self.modified = true;
         self.refresh();
-        Ok(true)
+        Ok(Some(label))
+    }
+
+    /// Moves to the state after `n` edits (0 is the file as it was opened or last reloaded).
+    pub fn go_to(&mut self, n: usize) -> Result<(), String> {
+        while self.history.len() > n {
+            self.undo(false)?;
+        }
+        while self.history.len() < n && !self.future.is_empty() {
+            self.undo(true)?;
+        }
+        Ok(())
     }
 
     fn build_scripts(&mut self, tags: &[Tag]) {
@@ -494,5 +527,52 @@ impl Doc {
         self.nodes[0].label = self.title();
         self.modified = false;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn movie() -> Doc {
+        // A bare movie: header, one ShowFrame, End.
+        let mut file = b"FWS\x08".to_vec();
+        let body: Vec<u8> = vec![0x08, 0, 0, 0, 0, 0x0c, 0x01, 0, 0x40, 0, 0, 0];
+        file.extend((8 + body.len() as u32).to_le_bytes());
+        file.extend(&body);
+        let path = std::env::temp_dir().join(format!("gfxstudio_history_{}.swf", std::process::id()));
+        std::fs::write(&path, &file).unwrap();
+        let doc = Doc::open(path.clone()).unwrap();
+        let _ = std::fs::remove_file(path);
+        doc
+    }
+
+    #[test]
+    fn edits_are_listed_by_name_and_can_be_jumped_between() {
+        let mut d = movie();
+        let base = d.movie.tags.len();
+        for name in ["first", "second", "third"] {
+            d.edit_as(name, |m| {
+                m.append(vec![gfx_studio::edit::new_tag(9, vec![1, 2, 3])]);
+                Ok(())
+            })
+            .unwrap();
+        }
+        assert_eq!(d.steps().0, ["first", "second", "third"]);
+        d.go_to(1).unwrap();
+        assert_eq!(d.movie.tags.len(), base + 1);
+        assert_eq!(d.steps(), (vec!["first"], vec!["second", "third"]));
+        d.go_to(3).unwrap();
+        assert_eq!(d.movie.tags.len(), base + 3);
+        d.go_to(0).unwrap();
+        assert_eq!(d.movie.tags.len(), base);
+        assert!(!d.can_undo() && d.can_redo());
+        // A new edit drops what was undone.
+        d.edit_as("new", |m| {
+            m.append(vec![gfx_studio::edit::new_tag(9, vec![])]);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(d.steps(), (vec!["new"], vec![]));
     }
 }

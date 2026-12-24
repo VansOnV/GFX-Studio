@@ -1,6 +1,6 @@
 //! ActionScript 2 bytecode to editable text and back, byte for byte.
 //!
-//! One instruction per line. `loc_N:` marks a jump target. Function, with and try
+//! One instruction per line. `locXXXX:` (hex offset, as in FFDec) marks a jump target; `loc_N:` and `reg:N` are still accepted. Function, with and try
 //! bodies are written inline and closed with `}`.
 use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write;
@@ -27,7 +27,7 @@ const NAMES: &[(u8, &str)] = &[
     (0x63, "BitLShift"), (0x64, "BitRShift"), (0x65, "BitURShift"), (0x66, "StrictEquals"),
     (0x67, "Greater"), (0x68, "StringGreater"), (0x69, "Extends"), (0x81, "GotoFrame"),
     (0x83, "GetURL"), (0x87, "StoreRegister"), (0x88, "ConstantPool"), (0x8a, "WaitForFrame"),
-    (0x8b, "SetTarget"), (0x8c, "GotoLabel"), (0x8d, "WaitForFrame2"), (0x8e, "DefineFunction2"),
+    (0x8b, "SetTarget"), (0x8c, "GoToLabel"), (0x8d, "WaitForFrame2"), (0x8e, "DefineFunction2"),
     (0x8f, "Try"), (0x94, "With"), (0x96, "Push"), (0x99, "Jump"), (0x9a, "GetURL2"),
     (0x9b, "DefineFunction"), (0x9d, "If"), (0x9e, "Call"), (0x9f, "GotoFrame2"),
 ];
@@ -119,6 +119,11 @@ pub(crate) fn block_sizes(op: &Op) -> Option<Vec<usize>> {
     }
 }
 
+/// DefineFunction2 flag bits in the order FFDec writes them: preloadParent, preloadRoot,
+/// suppressSuper, preloadSuper, suppressArguments, preloadArguments, suppressThis,
+/// preloadThis, preloadGlobal.
+const FLAG_BITS: [u16; 9] = [0x80, 0x40, 0x20, 0x10, 0x08, 0x04, 0x02, 0x01, 0x100];
+
 fn params(op: &Op, pool: &[&[u8]]) -> Option<String> {
     let mut c = Cursor { data: op.data, pos: 0 };
     let mut out = String::new();
@@ -127,15 +132,21 @@ fn params(op: &Op, pool: &[&[u8]]) -> Option<String> {
         0x96 => while !c.done() {
             sep(&mut out);
             match c.u8()? {
-                0 => quote(c.cstr()?, &mut out),
+                0 => {
+                    // FFDec shows pooled strings as plain text, so a literal that
+                    // also sits in the pool is marked with a `$` to keep it a literal.
+                    let s = c.cstr()?;
+                    if pool.contains(&s) { out.push('$'); }
+                    quote(s, &mut out);
+                }
                 1 => {
                     let bits = u32::from_le_bytes(c.take(4)?.try_into().ok()?);
                     let f = f32::from_bits(bits);
-                    if f.is_nan() { let _ = write!(out, "fbits:{bits:08x}"); } else { let _ = write!(out, "{f:?}f"); }
+                    if f.is_nan() { let _ = write!(out, "fbits:{bits:08x}"); } else { let _ = write!(out, "{f}f"); }
                 }
                 2 => out.push_str("null"),
                 3 => out.push_str("undefined"),
-                4 => { let _ = write!(out, "reg:{}", c.u8()?); }
+                4 => { let _ = write!(out, "register{}", c.u8()?); }
                 5 => match c.u8()? {
                     0 => out.push_str("false"),
                     1 => out.push_str("true"),
@@ -157,10 +168,7 @@ fn params(op: &Op, pool: &[&[u8]]) -> Option<String> {
                     // Show the string itself when writing it back would pick the same entry.
                     let first = s.and_then(|s| pool.iter().position(|x| x == s));
                     match s {
-                        Some(s) if first == Some(usize::from(i)) && (t == 8) == (i < 256) => {
-                            out.push('$');
-                            quote(s, &mut out);
-                        }
+                        Some(s) if first == Some(usize::from(i)) && (t == 8) == (i < 256) => quote(s, &mut out),
                         _ => { let _ = write!(out, "c{t}:{i}"); }
                     }
                 }
@@ -180,16 +188,25 @@ fn params(op: &Op, pool: &[&[u8]]) -> Option<String> {
             quote(c.cstr()?, &mut out);
         }
         0x81 => { let _ = write!(out, "{}", c.u16()?); }
-        0x87 | 0x9a => { let _ = write!(out, "{}", c.u8()?); }
+        0x87 => { let _ = write!(out, "{}", c.u8()?); }
+        0x9a => {
+            let b = c.u8()?;
+            if b & 0x3c != 0 { return None; }
+            let _ = write!(out, "{}, {}, {}", b & 0x80 != 0, b & 0x40 != 0, b & 3);
+        }
         0x8a => { let _ = write!(out, "{}, {}", c.u16()?, c.u8()?); }
         0x8d => { let _ = write!(out, "{}", c.u8()?); }
-        0x9f => while !c.done() {
-            sep(&mut out);
-            let _ = write!(out, "{}", c.u8()?);
-        },
+        0x9f => {
+            let b = c.u8()?;
+            if b & 0xfc != 0 { return None; }
+            let _ = write!(out, "{}, {}", b & 2 != 0, b & 1 != 0);
+            if b & 2 != 0 { let _ = write!(out, ", {}", c.u16()?); }
+        }
         0x9b => {
             quote(c.cstr()?, &mut out);
-            for _ in 0..c.u16()? {
+            let n = c.u16()?;
+            let _ = write!(out, ", {n}");
+            for _ in 0..n {
                 out.push_str(", ");
                 quote(c.cstr()?, &mut out);
             }
@@ -200,21 +217,32 @@ fn params(op: &Op, pool: &[&[u8]]) -> Option<String> {
             let count = c.u16()?;
             let registers = c.u8()?;
             let flags = c.u16()?;
-            let _ = write!(out, ", {registers}, {flags}");
+            if flags & 0xfe00 != 0 { return None; }
+            let _ = write!(out, ", {count}, {registers}");
+            for bit in FLAG_BITS {
+                let _ = write!(out, ", {}", flags & bit != 0);
+            }
             for _ in 0..count {
-                let _ = write!(out, ", {}:", c.u8()?);
+                let _ = write!(out, ", {}, ", c.u8()?);
                 quote(c.cstr()?, &mut out);
             }
             c.u16()?;
         }
         0x8f => {
             let flags = c.u8()?;
-            c.take(6)?;
-            let _ = write!(out, "{flags}, ");
-            if flags & 4 != 0 {
-                let _ = write!(out, "reg:{}", c.u8()?);
-            } else {
-                quote(c.cstr()?, &mut out);
+            let sizes = c.take(6)?;
+            let size = |i: usize| u16::from_le_bytes([sizes[i], sizes[i + 1]]);
+            if flags & 0xf8 != 0 || (flags & 1 == 0 && size(2) != 0) || (flags & 2 == 0 && size(4) != 0) {
+                return None;
+            }
+            if flags & 1 != 0 {
+                if flags & 4 != 0 {
+                    let _ = write!(out, "register{}", c.u8()?);
+                } else {
+                    quote(c.cstr()?, &mut out);
+                }
+            } else if flags & 4 != 0 || !c.cstr()?.is_empty() {
+                return None;
             }
         }
         0x94 => { c.u16()?; }
@@ -247,14 +275,18 @@ pub fn disassemble(code: &[u8]) -> Result<String, String> {
     }
     let mut pool: Vec<&[u8]> = Vec::new();
     let mut out = String::new();
-    // Ends of open blocks, innermost last.
-    let mut blocks: Vec<usize> = Vec::new();
+    // Open blocks, innermost last. A Try keeps its Catch and Finally parts in `rest`.
+    struct Open {
+        end: usize,
+        rest: Vec<(usize, &'static str)>,
+    }
+    let mut blocks: Vec<Open> = Vec::new();
     let line = |out: &mut String, depth: usize, text: &str| {
         let _ = writeln!(out, "{:width$}{text}", "", width = depth * 2);
     };
     for o in &ops {
         if targets.contains(&o.at) {
-            line(&mut out, blocks.len(), &format!("loc_{}:", o.at));
+            line(&mut out, blocks.len(), &format!("loc{:04x}:", o.at));
         }
         if o.code == 0x88 {
             let mut c = Cursor { data: o.data, pos: 0 };
@@ -266,19 +298,31 @@ pub fn disassemble(code: &[u8]) -> Result<String, String> {
         let mut sizes = None;
         let text = match (name, o.code) {
             (Some(name), 0x99 | 0x9d) => match jump_target(o) {
-                Some(t) if targets.contains(&t) => format!("{name} loc_{t}"),
+                Some(t) if targets.contains(&t) => format!("{name} loc{t:04x}"),
                 _ => raw(o),
             },
             (Some(name), c) if c < 0x80 => name.to_string(),
             (Some(name), _) => match params(o, &pool) {
                 Some(p) => {
                     // A block only opens if its end falls on an instruction inside the parent.
-                    let limit = blocks.last().copied().unwrap_or(code.len());
+                    let limit = blocks.last().map_or(code.len(), |b| b.end);
                     let ends = block_sizes(o).map(|s| {
-                        s.iter().scan(o.next, |at, n| { *at += n; Some(*at) }).collect::<Vec<_>>()
+                        let keep: Vec<(usize, &str)> = if o.code == 0x8f {
+                            let f = o.data[0];
+                            [(s[0], ""), (s[1], "Catch"), (s[2], "Finally")]
+                                .into_iter()
+                                .zip([true, f & 1 != 0, f & 2 != 0])
+                                .filter_map(|(p, on)| on.then_some(p))
+                                .collect()
+                        } else {
+                            vec![(s[0], "")]
+                        };
+                        keep.iter()
+                            .scan(o.next, |at, (n, name)| { *at += n; Some((*at, *name)) })
+                            .collect::<Vec<_>>()
                     });
                     match ends {
-                        Some(ends) if !ends.iter().all(|e| starts.contains(e) && *e <= limit) => raw(o),
+                        Some(ends) if !ends.iter().all(|(e, _)| starts.contains(e) && *e <= limit) => raw(o),
                         ends => {
                             sizes = ends;
                             let head = if p.is_empty() { name.to_string() } else { format!("{name} {p}") };
@@ -291,18 +335,24 @@ pub fn disassemble(code: &[u8]) -> Result<String, String> {
             (None, _) => raw(o),
         };
         line(&mut out, blocks.len(), &text);
-        if let Some(mut ends) = sizes {
-            // Try has up to three parts, separated by "} {".
-            ends.reverse();
-            blocks.extend(ends);
+        if let Some(ends) = sizes {
+            let mut ends = ends.into_iter();
+            if let Some((end, _)) = ends.next() {
+                blocks.push(Open { end, rest: ends.collect() });
+            }
         }
-        while blocks.last().is_some_and(|&e| e == o.next) {
-            blocks.pop();
+        while blocks.last().is_some_and(|b| b.end == o.next) {
+            let b = blocks.pop().unwrap_or(Open { end: 0, rest: Vec::new() });
             line(&mut out, blocks.len(), "}");
+            let mut rest = b.rest.into_iter();
+            if let Some((end, name)) = rest.next() {
+                line(&mut out, blocks.len(), &format!("{name} {{"));
+                blocks.push(Open { end, rest: rest.collect() });
+            }
         }
     }
     if targets.contains(&code.len()) {
-        line(&mut out, 0, &format!("loc_{}:", code.len()));
+        line(&mut out, 0, &format!("loc{:04x}:", code.len()));
     }
     Ok(out)
 }
@@ -395,6 +445,22 @@ impl Args {
     fn is_empty(&self) -> bool {
         self.list.len() == 0
     }
+    fn peek_word(&self) -> Option<&str> {
+        match self.list.as_slice().first() {
+            Some(Token::Word(w)) => Some(w),
+            _ => None,
+        }
+    }
+    fn flag(&mut self) -> Result<bool, String> {
+        match self.word()?.to_ascii_lowercase().as_str() {
+            "true" => Ok(true),
+            "false" => Ok(false),
+            w => Err(format!("`{w}` should be true or false")),
+        }
+    }
+    fn is_flag_next(&self) -> bool {
+        self.peek_word().is_some_and(|w| w.eq_ignore_ascii_case("true") || w.eq_ignore_ascii_case("false"))
+    }
 }
 
 fn zstr(out: &mut Vec<u8>, s: &[u8]) {
@@ -404,20 +470,25 @@ fn zstr(out: &mut Vec<u8>, s: &[u8]) {
 
 fn push_value(token: Token, pool: &[Vec<u8>], out: &mut Vec<u8>) -> Result<(), String> {
     let word = match token {
-        Token::Str(s) => {
+        // `$"text"` is always a literal string.
+        Token::Pooled(s) => {
             out.push(0);
             zstr(out, &s);
             return Ok(());
         }
-        Token::Pooled(s) => {
-            let i = pool.iter().position(|x| *x == s).ok_or_else(|| {
-                format!("\"{}\" is not in the ConstantPool; add it there or drop the $", String::from_utf8_lossy(&s))
-            })?;
-            match u8::try_from(i) {
-                Ok(i) => out.extend([8, i]),
-                Err(_) => {
-                    out.push(9);
-                    out.extend((i as u16).to_le_bytes());
+        // A plain "text" is a ConstantPool entry when the pool has it, as FFDec reads it.
+        Token::Str(s) => {
+            match pool.iter().position(|x| *x == s) {
+                Some(i) => match u8::try_from(i) {
+                    Ok(i) => out.extend([8, i]),
+                    Err(_) => {
+                        out.push(9);
+                        out.extend(u16::try_from(i).map_err(|_| "ConstantPool index is too large")?.to_le_bytes());
+                    }
+                },
+                None => {
+                    out.push(0);
+                    zstr(out, &s);
                 }
             }
             return Ok(());
@@ -436,7 +507,9 @@ fn push_value(token: Token, pool: &[Vec<u8>], out: &mut Vec<u8>) -> Result<(), S
         "false" => out.extend([5, 0]),
         "true" => out.extend([5, 1]),
         w => {
-            if let Some(n) = w.strip_prefix("reg:") {
+            if let Some(n) = w.strip_prefix("register").filter(|n| n.bytes().all(|b| b.is_ascii_digit()) && !n.is_empty()) {
+                out.extend([4, n.parse().map_err(|_| bad())?]);
+            } else if let Some(n) = w.strip_prefix("reg:") {
                 out.extend([4, n.parse().map_err(|_| bad())?]);
             } else if let Some(n) = w.strip_prefix("bool:") {
                 out.extend([5, n.parse().map_err(|_| bad())?]);
@@ -467,8 +540,25 @@ fn push_value(token: Token, pool: &[Vec<u8>], out: &mut Vec<u8>) -> Result<(), S
 struct Block {
     /// Positions of the size fields to patch, one per part.
     sizes: Vec<usize>,
+    /// The part being written.
     part: usize,
     start: usize,
+    /// A Try: where its flag byte is, and whether a catch name was given.
+    try_flags: Option<(usize, bool)>,
+    /// A Try whose last part is closed; Catch or Finally may still follow.
+    pending: bool,
+    catch_seen: bool,
+}
+
+/// Ends a Try that no Catch or Finally follows.
+fn finish_try(blocks: &mut Vec<Block>) -> Result<(), String> {
+    if blocks.last().is_some_and(|b| b.pending) {
+        let b = blocks.pop();
+        if b.is_some_and(|b| b.try_flags.is_some_and(|f| f.1) && !b.catch_seen) {
+            return Err("this Try names a catch variable but has no Catch block".into());
+        }
+    }
+    Ok(())
 }
 
 /// Encodes one instruction. Returns its size-field offsets within the data, if it opens a block.
@@ -493,19 +583,39 @@ fn encode(code: u8, a: &mut Args, pool: &mut Vec<Vec<u8>>, d: &mut Vec<u8>) -> R
             zstr(d, &a.string()?);
         }
         0x81 => d.extend(a.number::<u16>()?.to_le_bytes()),
-        0x87 | 0x8d | 0x9a => d.push(a.number()?),
+        0x87 | 0x8d => d.push(a.number()?),
+        0x9a => {
+            if a.is_flag_next() {
+                let (vars, target) = (a.flag()?, a.flag()?);
+                let method: u8 = a.number()?;
+                if method > 3 { return Err("the send method is 0 to 3".into()); }
+                d.push(u8::from(vars) << 7 | u8::from(target) << 6 | method);
+            } else {
+                d.push(a.number()?);
+            }
+        }
         0x8a => {
             d.extend(a.number::<u16>()?.to_le_bytes());
             d.push(a.number()?);
         }
-        0x9f => while !a.is_empty() {
-            d.push(a.number()?);
-        },
+        0x9f => {
+            if a.is_flag_next() {
+                let (bias, play) = (a.flag()?, a.flag()?);
+                d.push(u8::from(bias) << 1 | u8::from(play));
+                if bias { d.extend(a.number::<u16>()?.to_le_bytes()); }
+            } else {
+                while !a.is_empty() { d.push(a.number()?); }
+            }
+        }
         0x9b => {
             zstr(d, &a.string()?);
+            let count = if a.peek_word().is_some() { Some(a.number::<usize>()?) } else { None };
             let mut names = Vec::new();
             while !a.is_empty() {
                 names.push(a.string()?);
+            }
+            if count.is_some_and(|n| n != names.len()) {
+                return Err(format!("the parameter count is {} but {} names follow", count.unwrap_or(0), names.len()));
             }
             d.extend(u16::try_from(names.len()).map_err(|_| "too many parameters")?.to_le_bytes());
             for n in &names {
@@ -516,13 +626,19 @@ fn encode(code: u8, a: &mut Args, pool: &mut Vec<Vec<u8>>, d: &mut Vec<u8>) -> R
         }
         0x8e => {
             zstr(d, &a.string()?);
+            let count: usize = a.number()?;
             let registers: u8 = a.number()?;
-            let flags: u16 = a.number()?;
+            let mut flags = 0u16;
+            for bit in FLAG_BITS {
+                if a.flag()? { flags |= bit; }
+            }
             let mut list = Vec::new();
             while !a.is_empty() {
-                let w = a.word()?;
-                let r: u8 = w.strip_suffix(':').and_then(|w| w.parse().ok()).ok_or("parameters look like 0:\"name\"")?;
+                let r: u8 = a.number()?;
                 list.push((r, a.string()?));
+            }
+            if list.len() != count {
+                return Err(format!("the parameter count is {count} but {} parameters follow", list.len()));
             }
             d.extend(u16::try_from(list.len()).map_err(|_| "too many parameters")?.to_le_bytes());
             d.push(registers);
@@ -535,14 +651,18 @@ fn encode(code: u8, a: &mut Args, pool: &mut Vec<Vec<u8>>, d: &mut Vec<u8>) -> R
             return Ok(vec![d.len() - 2]);
         }
         0x8f => {
-            let flags: u8 = a.number()?;
-            d.push(flags);
-            d.extend([0; 6]);
-            if flags & 4 != 0 {
-                let w = a.word()?;
-                d.push(w.strip_prefix("reg:").and_then(|w| w.parse().ok()).ok_or("expected reg:N")?);
+            // The flags are filled in when Catch and Finally parts follow.
+            d.extend([0; 7]);
+            if a.is_empty() {
+                zstr(d, b"");
             } else {
-                zstr(d, &a.string()?);
+                match a.next()? {
+                    Token::Str(s) | Token::Pooled(s) => zstr(d, &s),
+                    Token::Word(w) => {
+                        d[0] = 4;
+                        d.push(w.strip_prefix("register").or_else(|| w.strip_prefix("reg:")).and_then(|w| w.parse().ok()).ok_or("expected a quoted name or registerN")?);
+                    }
+                }
             }
             return Ok(vec![1, 3, 5]);
         }
@@ -573,14 +693,34 @@ pub fn assemble(text: &str) -> Result<Vec<u8>, String> {
         }
         let mut args = Args { list: list.into_iter() };
         let head = args.word().map_err(at_line)?;
+        let follows = ["catch", "finally"].iter().position(|n| head.eq_ignore_ascii_case(n));
+        if follows.is_none() || !opens {
+            finish_try(&mut blocks).map_err(|e| format!("line {}: {e}", number + 1))?;
+        }
+        if let Some(which) = follows.filter(|_| opens) {
+            let part = which + 1;
+            let block = blocks.last_mut().filter(|b| b.pending && b.part < part)
+                .ok_or_else(|| at_line(format!("{head} must follow the closing `}}` of a Try{}", if which == 1 { " or Catch" } else { "" })))?;
+            if !args.is_empty() {
+                return Err(at_line("too many values".into()));
+            }
+            if let Some((flags_at, _)) = block.try_flags {
+                out[flags_at] |= 1 << which;
+            }
+            block.catch_seen |= which == 0;
+            block.part = part;
+            block.pending = false;
+            block.start = out.len();
+            continue;
+        }
         if head == "}" {
             let block = blocks.last_mut().ok_or_else(|| at_line("there is no block to close".into()))?;
             let size = u16::try_from(out.len() - block.start).map_err(|_| at_line("the block is longer than 65535 bytes".into()))?;
             let at = block.sizes[block.part];
             out[at..at + 2].copy_from_slice(&size.to_le_bytes());
-            block.part += 1;
-            block.start = out.len();
-            if block.part == block.sizes.len() {
+            if block.try_flags.is_some() {
+                block.pending = true;
+            } else {
                 blocks.pop();
             }
             continue;
@@ -607,7 +747,7 @@ pub fn assemble(text: &str) -> Result<Vec<u8>, String> {
             let (code, data) = parse().map_err(at_line)?;
             (code, data, Vec::new())
         } else {
-            let code = NAMES.iter().find(|n| n.1 == head).map(|n| n.0)
+            let code = NAMES.iter().find(|n| n.1.eq_ignore_ascii_case(&head) || (n.0 == 0x8c && head == "GotoLabel")).map(|n| n.0)
                 .ok_or_else(|| at_line(format!("unknown instruction `{head}`")))?;
             let mut data = Vec::new();
             let sizes = if matches!(code, 0x99 | 0x9d) {
@@ -634,10 +774,15 @@ pub fn assemble(text: &str) -> Result<Vec<u8>, String> {
             let base = out.len();
             out.extend(data);
             if !sizes.is_empty() {
-                blocks.push(Block { sizes: sizes.iter().map(|s| base + s).collect(), part: 0, start: out.len() });
+                let try_flags = (code == 0x8f).then(|| {
+                    let named = out[base] & 4 != 0 || out[base..].len() > 8;
+                    (base, named)
+                });
+                blocks.push(Block { sizes: sizes.iter().map(|s| base + s).collect(), part: 0, start: out.len(), try_flags, pending: false, catch_seen: false });
             }
         }
     }
+    finish_try(&mut blocks)?;
     if !blocks.is_empty() {
         return Err("a `{` block is never closed".into());
     }

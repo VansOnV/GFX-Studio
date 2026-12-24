@@ -35,11 +35,23 @@ impl App {
         let mut open = true;
         let mut run: Option<(usize, u16, bool, String)> = None;
         let mut rename: Option<(usize, u16, String)> = None;
+        let mut export: Option<(String, Vec<u8>, bool)> = None;
         if t.sample.is_empty() {
             t.sample = "The quick brown fox 0123456789".into();
             t.size = 40.0;
         }
+        let mut forget = false;
         egui::Window::new("Font tools").open(&mut open).default_width(560.0).show(ctx, |ui| {
+            if let Some(p) = &self.pending_font {
+                ui.horizontal(|ui| {
+                    ui.colored_label(theme::ok(), format!("Font file ready: {}", p.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned())));
+                    ui.weak("the next Add or Replace uses it.");
+                    if ui.small_button("Forget it").clicked() {
+                        forget = true;
+                    }
+                });
+                ui.separator();
+            }
             // Every compacted font of every open movie.
             let mut fonts = Vec::new();
             for (d, doc) in self.docs.iter().enumerate() {
@@ -98,6 +110,14 @@ impl App {
                     rename = Some((t.doc, *id, t.rename.trim().to_string()));
                 }
             });
+            ui.horizontal(|ui| {
+                if ui.button("Export as .ttf...").on_hover_text("Saves every glyph of this font as a TrueType file you can install or edit. Kerning is included.").clicked() {
+                    export = Some((f.name.clone(), font::to_ttf(f), false));
+                }
+                if ui.button("Export as .otf...").on_hover_text("Saves the font as an OpenType (CFF) file with cubic outlines.").clicked() {
+                    export = Some((f.name.clone(), font::to_otf(f), true));
+                }
+            });
             let have: std::collections::BTreeSet<u16> = f.order.iter().copied().collect();
             ui.add_space(6.0);
             ui.strong("Characters in this font");
@@ -144,9 +164,12 @@ impl App {
                 }
             });
         });
+        if forget {
+            self.pending_font = None;
+        }
         if let Some((d, id, name)) = rename {
             let selected = self.selected.filter(|s| s.doc == d).and_then(|s| self.path_of(s));
-            match self.docs[d].edit(|m| m.rename_font(id, &name)) {
+            match self.docs[d].edit_as("Font renamed", |m| m.rename_font(id, &name)) {
                 Ok(()) => {
                     self.after_edit(d, selected);
                     t.rename.clear();
@@ -154,6 +177,17 @@ impl App {
                     self.say(format!("Font {id} is now called \"{name}\". Save the file to keep it."));
                 }
                 Err(e) => self.fail(e),
+            }
+        }
+        if let Some((name, data, otf)) = export {
+            let ext = if otf { "otf" } else { "ttf" };
+            let safe: String = name.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == ' ' { c } else { '_' }).collect();
+            let safe = if safe.trim().is_empty() { "font".into() } else { safe.trim().to_string() };
+            if let Some(path) = rfd::FileDialog::new().add_filter(if otf { "OpenType font" } else { "TrueType font" }, &[ext]).set_title("Export font").set_file_name(format!("{safe}.{ext}")).save_file() {
+                match std::fs::write(&path, data) {
+                    Ok(()) => self.say(format!("Saved {}.", path.display())),
+                    Err(e) => self.fail(format!("Could not save the font: {e}")),
+                }
             }
         }
         if let Some((d, id, replace, extra)) = run {

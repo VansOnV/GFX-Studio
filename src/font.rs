@@ -2,6 +2,8 @@
 //! Port of FFDec's FontType, GlyphType, ContourType and EdgeType readers.
 use std::fmt::Write;
 
+mod cff;
+mod ttf;
 mod write;
 
 #[derive(Clone, PartialEq, Debug)]
@@ -238,4 +240,5 @@ pub fn parse(body: &[u8]) -> Result<Font, String> {
     Ok(Font { name: String::from_utf8_lossy(&name).into_owned(), flags, nominal, ascent, descent, leading, glyphs, order, kerning, rest })
 }
 
+pub use ttf::{to_otf, to_ttf};
 pub use write::{encode, from_ttf, TtfFont};

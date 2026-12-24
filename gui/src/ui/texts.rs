@@ -111,7 +111,7 @@ impl App {
                 let statics: Vec<(u16, String)> = ed.entries.iter().filter(|e| e.doc == d && e.is_static && e.text != e.old.1).map(|e| (e.id, e.text.clone())).collect();
                 if !statics.is_empty() {
                     let selected = self.selected.filter(|s| s.doc == d).and_then(|s| self.path_of(s));
-                    let result = self.docs[d].edit(|m| {
+                    let result = self.docs[d].edit_as("Static text edited", |m| {
                         for (id, text) in &statics {
                             let lines: Vec<String> = text.split('\n').map(str::to_string).collect();
                             m.set_static_text_lines(*id, &lines).map_err(|e| format!("static text {id}: {e}"))?;
@@ -131,7 +131,7 @@ impl App {
                     continue;
                 }
                 let selected = self.selected.filter(|s| s.doc == d).and_then(|s| self.path_of(s));
-                let result = self.docs[d].edit(|m| {
+                let result = self.docs[d].edit_as("Texts edited", |m| {
                     for (path, var, text) in &edits {
                         let tag = m.tag_ref(path).ok_or("a text field is gone")?;
                         let body = display::set_edit_text(&tag.body, var, text)?;

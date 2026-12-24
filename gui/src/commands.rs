@@ -84,7 +84,12 @@ impl App {
     /// Applies a change and selects the tag it returns.
     fn apply(&mut self, i: usize, what: &str, change: impl FnOnce(&mut Movie) -> Result<Option<Vec<usize>>, String>) -> Result<(), String> {
         let selected = self.selected.filter(|s| s.doc == i).and_then(|s| self.path_of(s));
-        let shown = self.docs[i].edit(change);
+        let target = selected.as_ref().and_then(|p| self.docs[i].tag(p)).map(|t| self.docs[i].tag_label(t));
+        let label = match target {
+            Some(t) if !what.contains(&t) => format!("{what} - {t}"),
+            _ => what.to_string(),
+        };
+        let shown = self.docs[i].edit_as(&label, change);
         match shown {
             Ok(shown) => {
                 self.after_edit(i, shown.or(selected));
@@ -110,11 +115,11 @@ impl App {
     pub(crate) fn undo(&mut self, i: usize, redo: bool) {
         let path = self.selected.filter(|s| s.doc == i).and_then(|s| self.path_of(s));
         match self.docs[i].undo(redo) {
-            Ok(true) => {
+            Ok(Some(label)) => {
                 self.after_edit(i, path);
-                self.say(if redo { "Redone" } else { "Undone" });
+                self.say(format!("{} {}", if redo { "Redone:" } else { "Undone:" }, label));
             }
-            Ok(false) => self.say(if redo { "Nothing to redo" } else { "Nothing to undo" }),
+            Ok(None) => self.say(if redo { "Nothing to redo" } else { "Nothing to undo" }),
             Err(e) => self.fail(e),
         }
     }
@@ -300,7 +305,7 @@ impl App {
                         let tags = if deps { movie.with_dependencies(&tag) } else { vec![tag] };
                         let n = tags.len();
                         let title = self.docs[other].title();
-                        let result = self.docs[other].edit(|m| {
+                        let result = self.docs[other].edit_as("Tags copied from another file", |m| {
                             let tags = m.adopt(tags)?;
                             put(m, &Place::End, tags)
                         });

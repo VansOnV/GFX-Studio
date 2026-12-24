@@ -12,6 +12,7 @@ pub mod shape;
 pub mod svg;
 pub mod import;
 pub mod edit;
+pub mod diff;
 mod statictext;
 
 const SPRITE: u16 = 39;

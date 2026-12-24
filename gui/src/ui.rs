@@ -17,6 +17,9 @@ mod textures;
 mod texts;
 mod fonts;
 mod exporter;
+mod history;
+mod compare;
+mod folder;
 
 #[derive(Clone, Copy)]
 enum Action {
@@ -38,6 +41,12 @@ enum Action {
     Resources,
     Hex,
     Search,
+    Compare,
+    History,
+    Undo,
+    Redo,
+    OpenFolder,
+    FolderPanel,
     Usages,
     Rename,
     Animation,
@@ -92,6 +101,12 @@ pub struct App {
     last_autosave: std::time::Instant,
     autosave_on: bool,
     restore: Option<(Vec<crate::safety::Recovered>, Vec<PathBuf>)>,
+    history_open: bool,
+    compare: Option<compare::Compare>,
+    folder: Option<folder::FolderView>,
+    show_folder: bool,
+    /// A font file dropped on the window, used by the next Add or Replace in Font tools.
+    pub(crate) pending_font: Option<PathBuf>,
 }
 
 fn stem(name: &str) -> String {
@@ -104,6 +119,12 @@ fn extension(path: &Path) -> String {
 
 fn safe_name(text: &str) -> String {
     text.chars().map(|c| if c.is_alphanumeric() || " ._-".contains(c) { c } else { '_' }).collect::<String>().trim().to_string()
+}
+
+fn action_open_folder(app: &mut App) {
+    if let Some(p) = rfd::FileDialog::new().set_title("Open a folder of .gfx files").pick_folder() {
+        app.open_folder(p);
+    }
 }
 
 fn confirm(title: &str, text: &str) -> bool {
@@ -172,6 +193,11 @@ impl App {
             last_autosave: std::time::Instant::now(),
             autosave_on: true,
             restore: None,
+            history_open: false,
+            compare: None,
+            folder: None,
+            show_folder: false,
+            pending_font: None,
         };
         if app.run.crashed && files.is_empty() {
             let lost = crate::safety::recovered();
@@ -182,7 +208,7 @@ impl App {
         } else if !app.run.crashed {
             crate::safety::clear_all_recovery();
         }
-        app.open_files(files);
+        app.handle_drop(files);
         app
     }
 
@@ -454,7 +480,7 @@ impl App {
         let Some(path) = dialog.pick_file() else { return };
         let result = std::fs::read_to_string(&path)
             .map_err(|e| e.to_string())
-            .and_then(|svg| self.docs[i].edit(|m| m.replace_shape(id, &svg, update_bounds)));
+            .and_then(|svg| self.docs[i].edit_as("Shape replaced", |m| m.replace_shape(id, &svg, update_bounds)));
         match result {
             Ok(()) => {
                 let path = self.selected.and_then(|s| self.path_of(s));
@@ -466,11 +492,12 @@ impl App {
     }
 
     pub(crate) fn change_font(&mut self, i: usize, id: u16, replace: bool, extra: &str) {
-        let Some(file) = font_dialog(if replace { "Replace font with" } else { "Take the new characters from" }) else { return };
+        let picked = self.pending_font.take().or_else(|| font_dialog(if replace { "Replace font with" } else { "Take the new characters from" }));
+        let Some(file) = picked else { return };
         let path = self.selected.and_then(|s| self.path_of(s));
         let result = std::fs::read(&file)
             .map_err(|e| e.to_string())
-            .and_then(|ttf| self.docs[i].edit(|m| m.change_font(id, &ttf, replace, extra)));
+            .and_then(|ttf| self.docs[i].edit_as(if replace { "Font replaced" } else { "Font extended" }, |m| m.change_font(id, &ttf, replace, extra)));
         match result {
             Ok(change) => {
                 self.after_edit(i, path);
@@ -489,7 +516,7 @@ impl App {
         let Some(folder) = dialog.pick_folder() else { return };
         let shapes: Vec<u16> = self.docs[i].movie.tags.iter().filter(|t| SHAPES.contains(&t.code)).filter_map(character_id).collect();
         let (mut done, mut failed) = (0, 0);
-        let result = self.docs[i].edit(|movie| {
+        let result = self.docs[i].edit_as("Bulk import", |movie| {
             for id in shapes {
                 let file = [format!("shape_{id}.svg"), format!("{id}.svg")].iter().map(|n| folder.join(n)).find(|p| p.exists());
                 let Some(file) = file else { continue };
@@ -689,6 +716,22 @@ impl App {
             (Action::Hex, _) => self.hex = !self.hex,
             (Action::TagList, _) => self.set_tag_list(!self.tag_list),
             (Action::Search, _) => self.search = Some(finder::Search::default()),
+            (Action::Compare, _) => self.start_compare(None),
+            (Action::History, _) => self.history_open = !self.history_open,
+            (Action::Undo, Some(i)) => self.undo(i, false),
+            (Action::Redo, Some(i)) => self.undo(i, true),
+            (Action::OpenFolder, _) => {
+                if let Some(p) = rfd::FileDialog::new().set_title("Open a folder of .gfx files").pick_folder() {
+                    self.open_folder(p);
+                }
+            }
+            (Action::FolderPanel, _) => {
+                if self.folder.is_some() {
+                    self.show_folder = !self.show_folder;
+                } else {
+                    action_open_folder(self);
+                }
+            }
             (Action::Usages, _) => self.start_usages(),
             (Action::Rename, _) => self.start_rename(),
             (Action::Animation, _) => self.start_animation(),
@@ -780,6 +823,9 @@ impl App {
                 }
             }
             ui.separator();
+            if ui.button("Open folder...").clicked() {
+                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("orb_folder"), true));
+            }
             if ui.button("Open backups folder").clicked() {
                 crate::safety::open_folder(&crate::safety::backups_dir());
             }
@@ -875,6 +921,10 @@ impl App {
                         group(ui, "View", |ui| {
                             column(ui, &[("viewresources16", "Resources", true, self.show_tree, Some(Action::Resources)), ("taglist16", "Tag list", any, self.tag_list, Some(Action::TagList)), ("viewhex16", "Hex dump", true, self.hex, Some(Action::Hex))], &mut action);
                         });
+                        group(ui, "Folder", |ui| {
+                            big(ui, "open32", &["Open", "folder..."], true, Some(Action::OpenFolder), &mut action);
+                            column(ui, &[("viewresources16", "Folder panel", true, self.show_folder, Some(Action::FolderPanel))], &mut action);
+                        });
                         group(ui, "GTA V", |ui| {
                             column(ui, &[("image16", "Load textures...", true, !self.ytds.is_empty(), Some(Action::LoadTextures)), ("font16", "Load font library...", true, self.library.is_some(), Some(Action::LoadFonts))], &mut action);
                         });
@@ -895,6 +945,13 @@ impl App {
                         });
                         group(ui, "Textures", |ui| {
                             big(ui, "textures32", &["Texture", "editor"], true, Some(Action::Textures), &mut action);
+                        });
+                        group(ui, "Compare", |ui| {
+                            big(ui, "replace32", &["Compare", "two files"], true, Some(Action::Compare), &mut action);
+                        });
+                        group(ui, "History", |ui| {
+                            let (can_undo, can_redo) = self.current().map_or((false, false), |i| (self.docs[i].can_undo(), self.docs[i].can_redo()));
+                            column(ui, &[("undo16", "Undo   Ctrl+Z", can_undo, false, Some(Action::Undo)), ("undo16", "Redo   Ctrl+Y", can_redo, false, Some(Action::Redo)), ("rawedit16", "Edit list...   Ctrl+H", any, self.history_open, Some(Action::History))], &mut action);
                         });
                     }
                     2 => group(ui, "Settings", |ui| {
@@ -1138,7 +1195,7 @@ impl App {
             Request::Error(e) => self.fail(e),
             Request::MovePoints(id, moves) => {
                 let path = self.path_of(sel);
-                match self.docs[sel.doc].edit(|m| m.move_shape_points(id, &moves)) {
+                match self.docs[sel.doc].edit_as("Shape points moved", |m| m.move_shape_points(id, &moves)) {
                     Ok(()) => {
                         self.after_edit(sel.doc, path);
                         self.say(format!("Moved {} point{} of shape {id}. Ctrl+Z undoes it; Save keeps it.", moves.len(), if moves.len() == 1 { "" } else { "s" }));
@@ -1150,9 +1207,9 @@ impl App {
                 let path = self.path_of(sel);
                 let sprite = self.docs[sel.doc].movie.tags.iter().any(|t| t.code == 39 && t.body.starts_with(&id.to_le_bytes()));
                 let (what, done) = if sprite {
-                    ("Sprite", self.docs[sel.doc].edit(|m| m.transform_sprite(id, matrix)))
+                    ("Sprite", self.docs[sel.doc].edit_as("Sprite transformed", |m| m.transform_sprite(id, matrix)))
                 } else {
-                    ("Shape", self.docs[sel.doc].edit(|m| m.transform_shape(id, matrix)))
+                    ("Shape", self.docs[sel.doc].edit_as("Shape transformed", |m| m.transform_shape(id, matrix)))
                 };
                 match done {
                     Ok(()) => {
@@ -1186,7 +1243,7 @@ impl App {
         let request = script::panels(ui, &self.icons, &mut self.scripts);
         if let script::Request::SaveSource(text) = &request {
             let at = Doc::script_path(path);
-            match self.docs[sel.doc].edit(|m| m.set_script_source(&at, text)) {
+            match self.docs[sel.doc].edit_as("Script compiled from ActionScript", |m| m.set_script_source(&at, text)) {
                 Ok(()) => {
                     self.scripts.editing_as = None;
                     self.scripts.editing = None;
@@ -1198,7 +1255,7 @@ impl App {
         }
         if let script::Request::Save(text) = request {
             let at = Doc::script_path(path);
-            match self.docs[sel.doc].edit(|m| m.set_script(&at, &text)) {
+            match self.docs[sel.doc].edit_as("Script saved (P-code)", |m| m.set_script(&at, &text)) {
                 Ok(()) => {
                     let path = path.to_vec();
                     self.after_edit(sel.doc, Some(path));
@@ -1221,6 +1278,8 @@ impl App {
                 Some(Action::Save)
             } else if i.consume_key(ctrl, Key::F) {
                 Some(Action::Search)
+            } else if i.consume_key(ctrl, Key::H) {
+                Some(Action::History)
             } else {
                 None
             }
@@ -1274,9 +1333,21 @@ impl eframe::App for App {
             self.open_files(vec![p]);
         }
         self.restore_window(ctx);
+        if ctx.data_mut(|d| d.remove_temp::<bool>(egui::Id::new("orb_folder"))).unwrap_or(false) {
+            action_open_folder(self);
+        }
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
-        if !dropped.is_empty() {
-            self.open_files(dropped);
+        if !dropped.is_empty() && self.compare.is_none() {
+            self.handle_drop(dropped);
+        }
+        if ctx.input(|i| !i.raw.hovered_files.is_empty()) {
+            let screen = ctx.screen_rect();
+            let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("drop_overlay")));
+            painter.rect_filled(screen, 0.0, theme::alpha(theme::bg(), 0.82));
+            painter.rect_stroke(screen.shrink(14.0), 18.0, Stroke::new(2.5, theme::accent()));
+            let lines = if self.compare.is_some() { "Drop to fill the Compare slots" } else { "Drop to open  -  .gfx  .ytd  .dds  .png  .ttf  .otf  or a folder" };
+            painter.text(screen.center(), Align2::CENTER_CENTER, lines, egui::FontId::proportional(22.0), theme::text());
+            ctx.request_repaint();
         }
         if ctx.input(|i| i.viewport().close_requested()) && !self.closing && self.docs.iter().any(|d| d.modified) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -1309,6 +1380,7 @@ impl eframe::App for App {
             ui.painter().circle_filled(dot, 7.0, if self.failed { theme::rgb(0xd03030) } else { theme::ok() });
             theme::label(ui, dot, Align2::CENTER_CENTER, if self.failed { "!" } else { "✔" }, 10.0, Color32::WHITE);
         });
+        self.folder_panel(ctx);
         if self.show_tree {
             let frame = if modern { egui::Frame::none().fill(theme::bg()).inner_margin(egui::Margin { left: panel_gap, right: 5.0, top: 0.0, bottom: 4.0 }) } else { egui::Frame::side_top_panel(&ctx.style()) };
             egui::SidePanel::left("tree").default_width(422.0).width_range(220.0..=700.0).resizable(true).frame(frame).show(ctx, |ui| {
@@ -1346,7 +1418,7 @@ impl eframe::App for App {
         self.prompt_window(ctx);
         if self.about {
             egui::Window::new("About GFX Studio").open(&mut self.about).resizable(false).show(ctx, |ui| {
-                ui.label("GFX Studio 0.2 - a Scaleform (ActionScript 2) editor for GTA V.");
+                ui.label("GFX Studio 0.3.0 - a Scaleform (ActionScript 2) editor for GTA V.");
                 ui.label("Written in Rust. Based on JPEXS Free Flash Decompiler (GPL-3.0).");
                 ui.label("Icons from FFDec, including the Silk set by Mark James (CC BY).");
             });
@@ -1358,6 +1430,8 @@ impl eframe::App for App {
         self.fonts_window(ctx);
         self.texture_window(ctx);
         self.settings_window(ctx);
+        self.history_window(ctx);
+        self.compare_window(ctx);
         self.startup_fade(ctx);
         if let Some(a) = action {
             self.act(ctx, a);

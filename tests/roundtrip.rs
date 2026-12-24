@@ -66,25 +66,60 @@ fn pcode_round_trips_blocks_jumps_and_values() {
     use gfx_studio::pcode::{assemble, disassemble};
     let source = r#"ConstantPool "a", "b\n"
 loc_0:
-Push $"b\n", "lit", 1.5f, -3, 2.25, true, null, undefined, reg:2
-DefineFunction2 "f", 3, 42, 1:"x" {
-  Push $"a"
+Push "b\n", $"a", "lit", 1.5f, 1f, -3, 2.25, 4.0, true, null, undefined, register2
+DefineFunction2 "f", 1, 42, false, false, false, false, false, true, false, true, false, 1, "x" {
+  Push "a"
   If loc_end
   Return
   loc_end:
 }
-Try 1, "e" {
-  Trace
-} {
-  Pop
-} {
+DefineFunction "g", 2, "p", "q" {
 }
+Try "e" {
+  Trace
+}
+Catch {
+  Pop
+}
+Finally {
+}
+Try register3 {
+}
+Catch {
+}
+Try {
+  Trace
+}
+Finally {
+  Pop
+}
+GetURL2 true, false, 2
+GotoFrame2 true, true, 7
+GotoFrame2 false, true
+GoToLabel "x"
 Jump loc_0
 "#;
     let code = assemble(source).unwrap();
     let text = disassemble(&code).unwrap();
     assert_eq!(assemble(&text).unwrap(), code, "{text}");
-    assert!(assemble("Push $\"missing\"").is_err());
+    // FFDec's spelling comes back out exactly.
+    for want in [
+        "Push \"b\\n\", $\"a\", \"lit\", 1.5f, 1f, -3, 2.25, 4.0, true, null, undefined, register2",
+        "DefineFunction2 \"f\", 1, 42, false, false, false, false, false, true, false, true, false, 1, \"x\" {",
+        "DefineFunction \"g\", 2, \"p\", \"q\" {",
+        "Try \"e\" {",
+        "Try register3 {",
+        "Try {",
+        "Catch {",
+        "Finally {",
+        "GetURL2 true, false, 2",
+        "GotoFrame2 true, true, 7",
+        "GoToLabel \"x\"",
+    ] {
+        assert!(text.lines().any(|l| l.trim() == want), "missing `{want}` in\n{text}");
+    }
+    assert!(assemble("Catch {\n}").is_err());
+    assert!(assemble("Try \"e\" {\n}").is_err());
     assert!(assemble("Jump nowhere").is_err());
     for n in 0..code.len() {
         let _ = disassemble(&code[..n]);

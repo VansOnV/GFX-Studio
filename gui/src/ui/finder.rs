@@ -242,7 +242,7 @@ impl App {
         });
         if preview || apply {
             let (old, new) = (r.old.trim().to_string(), r.new.trim().to_string());
-            let result = if apply { self.docs[doc].edit(|m| m.rename_in_scripts(&old, &new, true)) } else { self.docs[doc].movie.clone().rename_in_scripts(&old, &new, false) };
+            let result = if apply { self.docs[doc].edit_as("Renamed in scripts", |m| m.rename_in_scripts(&old, &new, true)) } else { self.docs[doc].movie.clone().rename_in_scripts(&old, &new, false) };
             match result {
                 Ok(found) if apply => {
                     let total: usize = found.iter().map(|f| f.1).sum();

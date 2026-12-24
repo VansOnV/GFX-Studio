@@ -1,0 +1,38 @@
+ConstantPool "a", "b"
+Push "a", "lit", 1.5f, 1f, 2.25, 4.0, -3, true, false, null, undefined, register2
+DefineFunction "g", 2, "p", "q" {
+  Push "a"
+  Return
+}
+DefineFunction2 "f", 1, 5, false, true, false, false, false, true, false, true, true, 1, "x" {
+  Push register1
+  Return
+}
+Try "e" {
+  Trace
+}
+Catch {
+  Pop
+}
+Finally {
+  Pop
+}
+Try register3 {
+  Trace
+}
+Catch {
+  Pop
+}
+Try {
+  Trace
+}
+Finally {
+  Pop
+}
+GetURL2 true, false, 2
+GotoFrame2 true, true, 7
+GotoFrame2 false, true
+GoToLabel "x"
+GetURL "a", "b"
+WaitForFrame 3, 2
+SetTarget "t"
